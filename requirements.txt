@@ -1,0 +1,6 @@
+Robotic_Arm==1.1.7
+pyrealsense2==2.59.2.11152
+numpy==2.4.6
+opencv-python-headless==5.0.0.93
+PyYAML==6.0.5
+mcp==1.30.0

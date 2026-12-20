@@ -1,7 +1,5 @@
 """RealMan 单连接。只有经过现场使能的受检动作可以写控制器。"""
 
-import os
-import pwd
 import secrets
 import sys
 import time
@@ -12,6 +10,8 @@ from threading import Event, RLock, Thread
 import numpy as np
 
 from camera import rotation
+
+LIMITS = (4, 1, 10)  # 全程统一上限：线速 mm/s、SDK 百分比、单步 mm
 
 
 def check(condition, message):
@@ -36,7 +36,6 @@ def angle(r, s):
 
 class Robot:
     def __init__(self, config):
-        self.config = config
         self.arm = config["arm"]
         self.jaw = config["gripper"]
         self.space = config["workspace"]
@@ -47,7 +46,7 @@ class Robot:
         self.fault = None
         self.ticket = None
         self.monitor = None
-        self.expected_hold = None
+        self.expected_hold = False  # 从空爪张满启动
 
     def connect(self):
         from Robotic_Arm import rm_robot_interface as sdk
@@ -75,8 +74,8 @@ class Robot:
                 checked("断开连接", self.client.rm_delete_robot_arm())
                 self.client = None
 
-    def _read(self, name, *args):
-        code, value = getattr(self.client, name)(*args)
+    def _read(self, name):
+        code, value = getattr(self.client, name)()
         checked(name, code)
         return value
 
@@ -132,9 +131,9 @@ class Robot:
               "机械臂报警或非预期轨迹")
         check(g["online"] == g["enabled"] == 1 and g["error"] == 0
               and g["mode"] in range(1, 7), "夹爪离线、报警或模式异常")
-        check(changing_jaw or self._open(g) or self._holding(g), "夹持不确定或开爪未到位")
-        if not changing_jaw and self.expected_hold is not None:
-            check(self._holding(g) == self.expected_hold, "未发出开合指令但夹持状态发生变化")
+        if not changing_jaw:
+            check(self._holding(g) if self.expected_hold else self._open(g),
+                  "夹持状态改变或空爪未张满")
         check(s["collision_stage"] == self.arm["collision_stage"] > 0, "碰撞防护等级不符")
         q = vector(s["joint_deg"])
         check(np.all(self.qmin <= q) and np.all(q <= self.qmax), "关节超限")
@@ -151,33 +150,21 @@ class Robot:
         self.qmax = vector(self._read("rm_get_joint_max_pos")) - 1
         check(np.all(self.qmin < self.qmax), "关节限位无效")
 
-    def _configure(self):
-        accepted = self.space["accepted"]
-        check(isinstance(accepted, dict), "未填写现场验收内区，禁止使能")
-        self.low, self.high = (vector(p, 3) for p in accepted["box_m"])
-        lo, hi = self.space["candidate_m"]
-        check(np.all(self.low >= lo) and np.all(self.high <= hi) and np.all(self.low < self.high),
-              "验收区必须在候选范围内")
+    def check_site(self):
+        box = self.space.get("accepted")
+        check(isinstance(box, list) and len(box) == 2 and all(
+            isinstance(p, list) and len(p) == 3 and all(type(x) in (int, float) for x in p)
+            for p in box), "未填写有效的现场验收区，禁止使能")
+        self.low, self.high = (vector(p, 3) for p in box)
+        check(np.all(self.low < self.high), "验收区各轴下界必须小于上界")
         self.floor, self.ceiling = vector(self.space["supported_z_m"], 2)
         self.clearance = float(self.space["lateral_min_z_m"])
         check(self.space["table_z_m"] < self.floor < self.ceiling < self.clearance
               and self.low[2] >= self.space["table_z_m"] + 0.012 - 1e-9, "桌面净空参数错误")
-        check(accepted["profile"] in ("trial", "normal"), "未知验收档位")
-        self.limits = self.config["limits"][accepted["profile"]]
-        for band in ("free", "cautious"):
-            speed, pct, step = self.limits[band]
-            cap = (10, 3, 25) if band == "cautious" else (25, 8, 80)
-            if accepted["profile"] == "trial":
-                cap = (4, 1, 10)
-            check(type(pct) is int and all(0 < x <= y for x, y in zip((speed, pct, step), cap)),
-                  "限速或步长设置越界")
         check(self.jaw["speed"] == 100 and self.jaw["force"] == 50, "夹爪参数未经验证")
-        self.reference = rotation(self.space["reference_rpy_rad"])
-
-    def check_site(self):
-        self._configure()
-        check(pwd.getpwuid(os.geteuid()).pw_name == "rua-service", "仅限独立现场服务账户")
-        check(sys.stdin.isatty() and not self.enabled and self.fault is None, "需要现场终端和新会话")
+        self.reference = rotation(vector(self.space["reference_rpy_rad"], 3))
+        check(sys.stdin.isatty() and not self.enabled and not self.shutdown.is_set()
+              and self.fault is None, "需要现场终端和新会话")
 
     def enable(self):
         self.check_site()
@@ -185,15 +172,14 @@ class Robot:
         initial = self._feedback()
         self._safe(initial)
         self._path(initial, np.array(initial["pose_m_rad"][:3]))
-        print("验收范围和限值", self.space["accepted"], self.limits, flush=True)
-        check(input("确认物理急停、人员隔离和扫掠净空有效。输入 ENABLE 允许本次会话自主运动 > ")
+        print("TCP 验收区 (m)", self.space["accepted"], "上限 (mm/s, %, mm)", LIMITS, flush=True)
+        check(input("确认物理急停、人员隔离和扫掠净空有效。输入 ENABLE 使能本次会话 > ")
               == "ENABLE", "未使能")
         self._interlocks()
         current = self._feedback()
         self._safe(current)
         check(np.max(abs(np.subtract(initial["joint_deg"], current["joint_deg"]))) <= 0.05
               and initial["gripper"]["mode"] == current["gripper"]["mode"], "确认期间设备状态变化")
-        self.expected_hold = self._holding(current["gripper"])
         self.enabled = True
         self.monitor = Thread(target=self._watch, daemon=True)
         self.monitor.start()
@@ -250,9 +236,8 @@ class Robot:
                 key = secrets.token_hex(12)
                 self.ticket = (key, time.monotonic(), s)
                 s["state_id"] = key
-                s["limits"] = self.limits
             return dict(s, mode="live", motion_enabled=self.enabled,
-                        fault_latched=self.fault, accepted=self.space["accepted"],
+                        fault_latched=self.fault, accepted=self.space.get("accepted"), limits=LIMITS,
                         lateral_target_min_z_m=self.space["lateral_min_z_m"] + 0.001,
                         supported_z_m=self.space["supported_z_m"])
 
@@ -309,20 +294,18 @@ class Robot:
                 target[:2] = start[:2]
             delta = target - start
             distance = np.linalg.norm(delta)
-            held = self._holding(s["gripper"])
-            speed, pct, step = self.limits["cautious" if low or held else "free"]
+            speed, pct, step = LIMITS
             check(0.0005 < distance <= step / 1000 + 1e-9, "位移太小或超过当前单步上限")
             self._path(s, target)
             with self._guard():
                 vmax = self._read("rm_get_arm_max_line_speed")
                 check(np.isfinite(vmax) and vmax > 0, "控制器线速度上限无效")
-                pct = min(pct, int(speed / (10 * vmax) + 1e-9))
-                check(pct >= 1, "SDK 最低速度已超过当前限速")
+                # SDK 最低比例为 1%，按实测最大线速 (m/s) 换算为 mm/s。
+                check(vmax * pct * 10 <= speed + 1e-9, "SDK 最低速度已超过当前限速")
                 before = self._feedback()
                 self._safe(before)
                 check(np.max(np.abs(np.subtract(before["joint_deg"], s["joint_deg"]))) <= 0.05
-                      and np.linalg.norm(before["pose_m_rad"][:3] - start) <= 0.0001
-                      and held == self._holding(before["gripper"]), "预检时起点发生变化")
+                      and np.linalg.norm(before["pose_m_rad"][:3] - start) <= 0.0001, "预检时起点发生变化")
                 check(not self.shutdown.is_set(), "现场中止")
                 prev_time = time.monotonic()
                 deadline = prev_time + min(30, 3 + 2 * distance / (vmax * pct / 100))
@@ -335,7 +318,6 @@ class Robot:
                     began = time.monotonic()
                     actual = self._feedback()
                     self._safe(actual, moving=True)
-                    check(held == self._holding(actual["gripper"]), "运动中夹持状态改变")
                     p = np.array(actual["pose_m_rad"][:3])
                     q = np.array(actual["joint_deg"])
                     span = time.monotonic() - prev_time

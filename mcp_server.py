@@ -50,15 +50,21 @@ def make_server(robot=None, camera=None, recording=None):
 
     def tool(fn):
         # 不让并发调用排成动作队列。耗时 SDK 调用不阻塞 HTTP 事件循环。
+        writing = fn.__name__ in ("move_to", "set_gripper")
+
         @wraps(fn)
         async def invoke(**kwargs):
-            writing = robot is not None and fn.__name__ in ("move_to", "set_gripper")
+            nonlocal frame
             if writing:
+                if robot is None:
+                    raise RuntimeError("回放禁止移动和开合夹爪")
                 request = mcp.get_context().request_context.request
                 if await request.is_disconnected():
                     raise RuntimeError("客户端已断开，取消请求")
             if not lock.acquire(blocking=False):
                 raise RuntimeError("设备正忙，请等待当前请求确认后再读取状态")
+            if writing:
+                frame = None
 
             def run():
                 try:
@@ -95,10 +101,7 @@ def make_server(robot=None, camera=None, recording=None):
         """获取一张未缩放的腕部 RGB 图和拍摄信息。新观测替换上一帧。"""
         nonlocal frame
         frame = None
-        if robot is None:
-            current = replace(recording)  # 每次请求产生新的观测编号
-        else:
-            current = robot.observe(camera)
+        current = replace(recording) if robot is None else robot.observe(camera)
         info = dict(mode="replay" if robot is None else "live",
                     observation_id=current.id, width=640, height=480,
                     pixel="左上(0,0)，u向右，v向下", K=current.K.tolist(),
@@ -120,19 +123,11 @@ def make_server(robot=None, camera=None, recording=None):
     @tool
     def move_to(state_id: str, x_m: StrictFloat, y_m: StrictFloat, z_m: StrictFloat):
         """单段 MoveL 到 Base 下绝对 TCP XYZ，固定当前俯视姿态。使用 get_state 的新 state_id。"""
-        nonlocal frame
-        if robot is None:
-            raise RuntimeError("录像模式禁止运动")
-        frame = None
         return robot.move_to(state_id, [x_m, y_m, z_m])
 
     @tool
     def set_gripper(state_id: str, action: Literal["open", "close"]):
         """开爪或持续力控闭合，返回实际反馈。使用 get_state 的新 state_id。"""
-        nonlocal frame
-        if robot is None:
-            raise RuntimeError("录像模式禁止夹爪动作")
-        frame = None
         return robot.set_gripper(state_id, action)
 
     return mcp

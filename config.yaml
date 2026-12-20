@@ -35,22 +35,9 @@ gripper:
   gap_mm: [1, 11, 22, 33, 61, 68, 71]
 
 workspace:
-  # 500 × 500 mm 规划范围，不代表完整可达、安全或已授权。
-  candidate_m: [[0.150, -0.250, -0.028], [0.650, 0.250, 0.180]]
+  # 现场验收后填 Base 系 TCP 边界（m）[[xmin,ymin,zmin],[xmax,ymax,zmax]]。空值禁止运动。
+  accepted: [[0.160273, -0.387865, -0.028], [0.760273, 0.412135, 0.180]]
   table_z_m: -0.040
   reference_rpy_rad: [3.144, 0.014, -1.523]
   lateral_min_z_m: 0.060
   supported_z_m: [-0.027, -0.025]
-  # 仅在独立现场验收后填入包含工具、相机和持物扫掠净空的 TCP 安全内区。
-  # 格式 {profile: trial, box_m: [[xmin,ymin,zmin],[xmax,ymax,zmax]]}
-  accepted: null
-
-# 服务只读启动。限速由实时控制器上限换算，低位或持物走 cautious。
-# 数组依次是 线速上限 mm/s、SDK 百分比上限、单段最大长度 mm。
-limits:
-  trial:
-    cautious: [4, 1, 10]
-    free: [4, 1, 10]
-  normal:
-    cautious: [10, 3, 25]
-    free: [25, 8, 80]

@@ -1,4 +1,4 @@
-# 所有长度为米，SDK 欧拉角为弧度，关节角为度。只由现场人员维护。
+# 无后缀的长度为米，SDK 欧拉角为弧度，关节角为度。只由现场人员维护。
 arm:
   ip: 192.168.1.18
   port: 8080
@@ -29,6 +29,8 @@ camera:
 gripper:
   speed: 100
   force: 50
+  open_raw: [949, 1001]  # 模式 1 且位于末段标定区间，约 68～71 mm
+  # 模式 6 搬运仍须满足已有实测范围。支撑位可采集范围外读数，不自动扩大范围。
   held_raw: [241, 264]
   held_force_g: [140, 787]
   feedback_raw: [18, 148, 299, 448, 849, 949, 1001]
@@ -41,3 +43,19 @@ workspace:
   reference_rpy_rad: [3.144, 0.014, -1.523]
   lateral_min_z_m: 0.060
   supported_z_m: [-0.027, -0.025]
+
+task:
+  timeout_s: 600  # 绝对期限，成功操作只刷新空闲计时
+  idle_timeout_s: 120
+  max_actions: 40
+
+# 现场调试目标。采样只做预检，速度比例由控制器上限和本次运动确定。
+motion:
+  empty_mm_s: 10
+  held_mm_s: 8
+  low_mm_s: 4
+  angular_deg_s: 3
+  yaw_range_deg: [-45, 45]
+  max_target_mm: 100
+  sample_mm: 2
+  sample_deg: 2

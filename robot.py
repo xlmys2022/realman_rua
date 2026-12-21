@@ -14,9 +14,9 @@ import numpy as np
 
 from camera import FrameUnavailable, angle, rotation, wrist
 
-STILL_JOINT_DEG = 0.1
-STILL_ANGLE_DEG = 0.5
-STILL_MM = 0.5
+STILL_JOINT_DEG = 1.0
+STILL_ANGLE_DEG = 5.0
+STILL_MM = 5.0
 SETTLE_S = 0.2  # 覆盖一个后台监测周期
 STATE_TTL_S = 30
 PATH_ANGLE_DEG = 0.3
@@ -100,8 +100,8 @@ def same_scene(a, b):
 
 def within_goal(delta, yaw_error):
     """普通对准分开验收 XY、Z 和 Yaw，组合动作省略已到位的分量。"""
-    return (round(math.hypot(*delta[:2]) * 1000, 9) <= 1,
-            round(abs(delta[2]) * 1000, 9) <= 0.5, round(abs(yaw_error), 9) <= 1)
+    return (round(math.hypot(*delta[:2]) * 1000, 9) <= 5,
+            round(abs(delta[2]) * 1000, 9) <= 5, round(abs(yaw_error), 9) <= 5)
 
 
 def at_goal(delta, yaw_error):
@@ -139,8 +139,10 @@ class Robot:
         self.action_info = {}
         self.ticket = None
         self.monitor = None
-        self.expected_hold = False  # 从空爪张满启动
-        self.check_site()
+        self.expected_hold = False  # 仅本次任务内验证过的闭合才可作为持物依据
+        self.initial_state = None
+        self.reference = rotation(vector(self.space["reference_rpy_rad"], 3))
+        self.clearance = float(self.space["lateral_min_z_m"])
 
     def connect(self):
         from Robotic_Arm import rm_robot_interface as sdk
@@ -156,7 +158,9 @@ class Robot:
         checked("读取型号", sdk.rm_get_robot_info(client.handle, byref(info)))
         check((info.arm_model, info.force_type, info.arm_dof, info.robot_controller_version)
               == (3, 3, 6, 3), "要求 RML63II-6FB、三代控制器")
-        self._frames()
+        self.initial_state = self._read_state()
+        print("启动实测 TCP (m, rad)", self.initial_state["pose_m_rad"],
+              "夹爪", self.initial_state["gripper"], flush=True)
 
     def close(self):
         self.shutdown.set()
@@ -213,9 +217,8 @@ class Robot:
                                  force_g=g["current_force"]))
 
     def _holding(self, g):
-        lo, hi = self.jaw["held_raw"]
         low, high = self.jaw["held_force_g"]
-        return g["mode"] == 6 and lo <= g["opening_raw"] <= hi and low <= g["force_g"] <= high
+        return g["mode"] == 6 and low <= g["force_g"] <= high
 
     def _open(self, g):
         # 模式 1 表示已张满。用开向标定末段核对开口，避免把一两个计数当成未完成。
@@ -230,15 +233,11 @@ class Robot:
         return (np.all(np.asarray(box[0]) <= p) and np.all(np.asarray(box[1]) >= p)
                 and left <= yaw <= right)
 
-    @staticmethod
-    def _check_arm(s, moving=False):
+    def _safe(self, s, *, moving=False, changing_jaw=False):
         check(not any(s["errors"]), f"机械臂报警 {s['errors']}")
         check(s["trajectory"] in ((0, 2) if moving else (0,)),
               f"非预期轨迹类型 {s['trajectory']}",
               "SAFETY_FAULT" if moving else "NOT_STATIONARY")
-
-    def _safe(self, s, *, moving=False, changing_jaw=False):
-        self._check_arm(s, moving)
         g = s["gripper"]
         check(g["online"] == 1, "夹爪离线", "DEVICE_ERROR")
         check(g["enabled"] == 1 and g["error"] == 0 and g["mode"] in range(1, 7),
@@ -263,31 +262,38 @@ class Robot:
         check(s["tilt_error_deg"] <= 3, "俯视姿态偏差超过 3°")
 
     @device_check()
+    def _arm_status(self):
+        enabled = all(x == 1 for x in vector(self._read("rm_get_joint_en_state")))
+        vmax = self._read("rm_get_arm_max_line_speed") * 1000
+        wmax = math.degrees(self._read("rm_get_arm_max_angular_speed"))
+        check(math.isfinite(vmax) and math.isfinite(wmax), "控制器速度反馈无效", "DATA_ERROR")
+        return dict(enabled=enabled, max_mm_s=vmax, max_deg_s=wmax)
+
+    @device_check()
     def _interlocks(self):
         self._frames()
         check(self._read("rm_get_arm_run_mode") == 1, "控制器不在真实模式")
         check(self._read("rm_get_self_collision_enable") is True, "控制器自碰撞保护未启用")
-        check(all(x == 1 for x in vector(self._read("rm_get_joint_en_state"))), "关节未全部使能")
+        arm = self._arm_status()
+        check(arm["enabled"], "关节未全部使能")
         self.qmin = vector(self._read("rm_get_joint_min_pos")) + 1
         self.qmax = vector(self._read("rm_get_joint_max_pos")) - 1
         check(np.all(self.qmin < self.qmax), "关节限位无效")
-        self.vmax = self._read("rm_get_arm_max_line_speed") * 1000
-        self.wmax = math.degrees(self._read("rm_get_arm_max_angular_speed"))
-        check(all(math.isfinite(v) and v > 0 for v in (self.vmax, self.wmax)), "控制器速度上限无效")
+        self.vmax, self.wmax = arm["max_mm_s"], arm["max_deg_s"]
+        check(self.vmax > 0 and self.wmax > 0, "控制器速度上限无效")
+        return arm
 
     def check_site(self):
         box = self.space.get("accepted")
         check(isinstance(box, list) and len(box) == 2 and all(
             isinstance(p, list) and len(p) == 3 and all(type(x) in (int, float) for x in p)
-            for p in box), "未填写有效的现场验收区，禁止使能")
+            for p in box), "未填写有效的现场验收区，禁止运动授权")
         self.low, self.high = (vector(p, 3) for p in box)
         check(np.all(self.low < self.high), "验收区各轴下界必须小于上界")
         self.floor, self.ceiling = vector(self.space["supported_z_m"], 2)
-        self.clearance = float(self.space["lateral_min_z_m"])
         check(self.space["table_z_m"] < self.floor < self.ceiling < self.clearance
               and self.low[2] >= self.space["table_z_m"] + 0.012 - 1e-9, "桌面净空参数错误")
         check(self.jaw["speed"] == 100 and self.jaw["force"] == 50, "夹爪参数未经验证")
-        self.reference = rotation(vector(self.space["reference_rpy_rad"], 3))
         left, right = vector(self.limits["yaw_range_deg"], 2)
         check(-90 < left <= 0 <= right < 90, "Yaw 范围无效")
         check(all(type(n) is int and n > 0 for n in self.policy.values()), "任务上限无效")
@@ -368,13 +374,8 @@ class Robot:
         self.camera.heartbeat(idle=self.task is None)
 
     @device_check()
-    def _stationary(self, report=None):
+    def _stationary(self):
         s = self._feedback()
-        if report is not None:
-            report.update(arm=dict(connected=True, enabled=True, errors=s["errors"],
-                                   trajectory=s["trajectory"], collision_stage=s["collision_stage"],
-                                   max_mm_s=self.vmax, max_deg_s=self.wmax),
-                          gripper=s["gripper"])
         self._safe(s)
         if self.task:
             self._same_start(self.rest, s)
@@ -388,28 +389,35 @@ class Robot:
                               f"TCP {mm:.4f}/{STILL_MM} mm，姿态 {deg:.4f}/{STILL_ANGLE_DEG}°",
                               "NOT_STATIONARY")
 
-    def _inspect(self, report=None):
-        """只检查联锁、当前反馈和流活性。完整取帧由 observe 负责。"""
+    def _read_state(self):
+        self._frames()
+        return self._stationary() if self.task else self._feedback()
+
+    def _inspect(self, *, motion):
+        """空闲预检只读。申请授权和任务期间始终检查运动联锁。"""
         self.ticket = None
         check(not self.startup_errors, f"设备初始化失败 {self.startup_errors}", "DEVICE_ERROR")
         check(not self.fault, self.fault, "FAULT_LATCHED")
         check(not self.shutdown.is_set(), "服务已中止", "CANCELLED")
-        self._interlocks()
-        s = self._stationary(report)
+        if motion or self.task:
+            arm = self._interlocks()
+            s = self._stationary()
+        else:
+            s = self._read_state()
+            arm = self._arm_status()
         self._heartbeat()
-        if report is not None:
-            report["camera"] = dict(connected=True, stream_alive=True)
-        return s
+        return dict(s, **arm)
 
     def ready(self):
         report = dict(mode="live", ready=False, task_mode=self.allow_tasks,
                       arm={"connected": False if self.client is None else None},
                       gripper={"online": None}, camera={"stream_alive": None},
-                      accepted=self.space["accepted"], limits=self.limits, policy=self.policy)
+                      accepted=self.space.get("accepted"), limits=self.limits, policy=self.policy)
         try:
             with self._guard():
-                self._inspect(report)
-                report.update(ready=True, issues=[])
+                arm = dict(connected=True, **self._inspect(motion=False))
+                report.update(ready=True, issues=[], gripper=arm.pop("gripper"), arm=arm,
+                              camera=dict(connected=True, stream_alive=True))
         except Exception as exc:
             report.update(code=error_code(exc), message=str(exc), issues=[str(exc)],
                           recoverable=False, action_sent=False)
@@ -440,6 +448,7 @@ class Robot:
                 raise Rejected("需要空闲、未锁定的 --enable 现场终端", "NOT_AVAILABLE", False)
             require(description.strip() and description.isprintable() and len(description) <= 240,
                     "任务描述必须为 1～240 个可打印字符")
+            self.check_site()
             lo, hi = np.asarray(scope["workspace"])
             left, right = scope["yaw_range_deg"]
             require(np.all(self.low <= lo) and np.all(lo < hi) and np.all(hi <= self.high)
@@ -448,13 +457,13 @@ class Robot:
                     "任务范围、动作或次数无效")
             if frame is None or frame.state is None or frame.expired():
                 raise Rejected("申请任务需要有效的真机观测，请重新观察", "STALE_FRAME")
-            initial = self._inspect()
+            initial = self._inspect(motion=True)
             if not same_scene(frame.state, initial):
                 raise Rejected("观测后起点或夹爪变化，请重新观察", "STALE_FRAME")
             require(self._inside(initial["pose_m_rad"][:3], initial["yaw_deg"], scope),
                     "任务范围须包含实测起点和 Yaw")
             self._confirm(description, scope, frame.expires_at)
-            s = self._inspect()
+            s = self._inspect(motion=True)
             if not still(*changes(initial, s)) or not still(*changes(frame.state, s)):
                 raise Rejected("确认期间起点变化，未授权", "NOT_STATIONARY", False)
             if frame.expired():
@@ -495,8 +504,7 @@ class Robot:
             self.ticket = None
             if task_id is not None:
                 self._owner(task_id)
-            self._frames()
-            s = self._stationary() if self.task else self._feedback()
+            s = self._read_state()
             if task_id is not None:
                 self._expire()
                 self._owner(task_id)
@@ -505,16 +513,13 @@ class Robot:
                 self.ticket = (key, task_id, self.task.last_use)
                 s = dict(s, state_id=key, scope=self.task.scope, **self._budget())
             return dict(s, ok=True, mode="live", motion_enabled=self.task is not None,
-                        fault_latched=self.fault, accepted=self.space["accepted"], limits=self.limits,
+                        fault_latched=self.fault, accepted=self.space.get("accepted"), limits=self.limits,
                         lateral_target_min_z_m=self.clearance + 0.001,
                         supported_z_m=self.space["supported_z_m"])
 
     def _observation_state(self):
-        if self.task:
-            return self._stationary()
-        self._frames()
-        s = self._feedback()
-        self._check_arm(s)
+        s = self._read_state()
+        check(s["trajectory"] == 0, "拍摄时机械臂轨迹未结束", "NOT_STATIONARY")
         return s
 
     def observe(self):

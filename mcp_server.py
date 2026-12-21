@@ -115,7 +115,7 @@ def make_server(robot=None, recording=None, reference=None):
     @tool
     def task_control(task: str | None = None, scope: Scope | None = None,
                      finish_task_id: str | None = None):
-        """无参检查设备。task 与 scope 一起申请一次现场授权，范围含 Base 米坐标上下界、相对 Yaw 度数范围、动作和次数。仅传 finish_task_id 撤销。"""
+        """无参只读检查，ready 表示状态和相机流可读。task 与 scope 一起申请运动授权，范围含 Base 米坐标上下界、相对 Yaw 度数范围、动作和次数。仅传 finish_task_id 撤销。"""
         nonlocal frame
         current, frame = frame, None  # 授权只消费最近一次成功观测，检查、取消后也不复用
         if robot is None:

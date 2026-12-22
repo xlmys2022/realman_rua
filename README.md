@@ -37,7 +37,7 @@ cd "$HOME/Documents/robot/realman_rua" && (
     -c 'mcp_servers.rua.url="http://127.0.0.1:8766/mcp"' \
     -c 'mcp_servers.rua.bearer_token_env_var="RUA_TOKEN"' \
     -c 'mcp_servers.rua.tool_timeout_sec=180' \
-    -c 'mcp_servers.rua.enabled_tools=["task_control","get_state","observe","pixel_to_world","move_to","set_gripper"]' \
+    -c 'mcp_servers.rua.enabled_tools=["task_control","get_state","observe","pixels_to_world","move_to","set_gripper"]' \
     -c 'mcp_servers.rua.default_tools_approval_mode="approve"'
 )
 ```
@@ -49,7 +49,15 @@ cd "$HOME/Documents/robot/realman_rua" && (
 1. 在 B 下达自然语言任务。无参 `task_control()` 的 `ready` 表示可回读状态且相机流有活性，`task_mode` 表示允许申请任务，`motion_authorized` 表示已获运动授权。用 `get_state()` 查看实时反馈，用 `observe()` 获取定位和申请所需的新帧。
 2. 先规划，再用新鲜观测复核。A 显示任务、Base TCP 边界、Yaw、动作、次数和该帧剩余有效时间。核对目标、急停、人员隔离、支撑面和整段扫掠净空，在剩余时间内输入 A 此次显示的完整 `AUTHORIZE xxxx`。其他输入取消。确认前后复查联锁和起点，真机帧从接收时起有效 90 秒，人工确认共用这段时间。
 3. Codex 在每次写入前凭 task_id 获取一次性状态编号，完成视觉验证后主动结束授权。总限时 600 秒，空闲 120 秒，最多 40 次实际下发。带任务编号的有效取状态、任务中成功观测、有效选点和动作完成刷新空闲时间，不延长总时间。
-4. 正常退出前确认已撤销授权、空爪、轨迹结束且停稳，退出 B，再在 A 按 Ctrl+C。执行中断连或取消会通知动作线程停止。A 的 Ctrl+C 是软件中止。发生人员进入、意外运动或停止未确认时立即使用独立物理急停。[控制器轨迹停止](https://develop.realman-robotics.com/robot/apipython/classes/motionControl/)后仍保持动力，不保证夹爪停止。禁止盲目重发、自动松爪或解除锁定，故障后由现场人员核查。
+4. 正常退出前确认已撤销授权、空爪、轨迹结束且停稳，退出 B，再在 A 按 Ctrl+C。执行中断连或取消会通知动作线程停止。A 的 Ctrl+C 是软件中止。发生人员进入、意外运动或停止未确认时立即使用独立物理急停。[控制器轨迹停止](https://develop.realman-robotics.com/robot/apipython/classes/motionControl/)后仍保持动力，不保证夹爪停止。禁止盲目重发、自动松爪或自动解除锁定。
+
+### 终端 A 手动解除软件锁存
+
+1. 故障触发后，RUA 撤销授权、锁存并尝试停止。现场人员须先排除故障原因，确认机械臂停稳、设备正常、夹爪空且张满、工件已安全支撑。任何一项不明确时保持锁存。
+2. 看到复位提示后，仅由现场人员在终端 A 单独输入大写 `RESET` 并回车，表示上述条件已确认。预先输入、管道输入、终端 B 和 MCP 请求均无效。服务退出期间不能复位。
+3. 服务复核设备联锁、相机流和两次间隔至少 200 ms 的臂爪反馈。两次均须无报警、轨迹空闲、空爪张满，位姿满足停稳要求且最大关节变化小于 0.02°。检查失败会提示原因并保留原故障，排除问题后等待新提示再输入。
+
+成功后仅解除 RUA 软件锁存，回到无授权状态。不会清除控制器报警、使能硬件、开合夹爪或恢复原动作。旧任务、状态编号和观测失效。新任务须重新检查、拍摄并在 A 完成独立的 `AUTHORIZE` 确认。后台线程在锁存期间监听终端，新授权生效后继续监测停稳状态和相机流。
 
 ## 最简现场复测
 
@@ -69,9 +77,9 @@ cd "$HOME/Documents/robot/realman_rua" && (
 | 固定参考 | 按授权时的实测位姿建立，每次 MoveL 停稳后更新。后台每 200 ms 和下一动作起点均对照同一位置。读状态、拍照、开合不移动参考。0.3587 mm 单值不能证明噪声或危险，须结合轨迹、速度、关节和后续累计变化。 |
 | 工作空间 | Base TCP 验收区见 config.yaml，任务范围只能更小。Yaw 相对参考俯视姿态绕 Base +Z，范围 ±45°，去掉 Yaw 后倾角偏差 ≤3°。桌面 Z −40 mm。 |
 | 路径 | 每段 ≤100 mm，每 ≤2 mm、≤2° 采样。SDK 逆解、相邻关节差 ≤4°、关节限位内缩 1°、自碰撞和 FK 一致性（≤0.5 mm、≤0.1°）只做下发前预检。实测仍检查关节、碰撞和空间。碰撞等级 4。 |
-| 运动中 | 直线偏差 ≤1 mm，规划姿态差 ≤0.3°，到位后按 Yaw 容差验收并保护倾角变化 ≤0.3°。纯旋转 TCP 漂移 ≤0.5 mm。横移和旋转起终点 Z ≥61 mm，实测路径下限 60 mm。低位只传 Z，保持实测 XY 和姿态，整段用低速。 |
-| 速度 | 高位空爪、持物、低位上限分别 10、8、4 mm/s，角速度 3°/s，关节 12°/s。按高位 5 mm/s、低位 2.5 mm/s、旋转 2°/s 和[控制器上限](https://develop.realman-robotics.com/robot/apipython/classes/tipVelocityParameters/)取较小整数比例，低于 1% 拒绝。保留原 2% 换算条件，[MoveL 比例](https://develop.realman-robotics.com/robot/apipython/classes/movePlan/)不保证实际速度。 |
-| 测速 | 位姿配对该次机械臂查询的起止中点，首段从下发前最后一组读数算起。运动轮询等待 30 ms，回读和相邻采样间隔上限 350 ms。相邻采样与 ≥150 ms 窗口分别检查，位移差余量 0.1 mm、角度差一格 0.001 rad（约 0.0573°），关节相邻差余量 0.03°。窗口不足时峰值为 null。 |
+| 运动中 | 规划直线路径偏差 ≤5 mm，规划姿态偏差 ≤3°，纯旋转 TCP 漂移 ≤3 mm。路径投影仍按 1 mm 和 0.3° 归一化。到位后按原 Yaw 容差验收，以实测 Yaw 核对倾角变化 ≤3°。横移和旋转起终点 Z ≥61 mm，实测路径下限 60 mm。低位只传 Z，保持实测 XY 和姿态，整段用低速。 |
+| 速度 | 实测保护上限为低位垂直升降 12 mm/s、高位空爪 30 mm/s、高位持物 24 mm/s、末端旋转 9°/s，关节仍为 12°/s。规划上限为低位 7.5 mm/s、高位空爪和持物均为 15 mm/s、末端旋转 6°/s。按[控制器上限](https://develop.realman-robotics.com/robot/apipython/classes/tipVelocityParameters/)换算百分比，组合运动取较小值，向下取整后低于 1% 拒绝。[MoveL 比例](https://develop.realman-robotics.com/robot/apipython/classes/movePlan/)不保证实际速度。 |
+| 测速 | 位姿时间取该次机械臂查询的起止中点。末端线速度和角速度仅按 ≥150 ms 窗口的首尾位姿差判定超速，首个窗口从下发前最后一组读数算起。每个窗口的位移差余量为 0.1 mm，角度差余量为 0.001 rad（约 0.0573°）。无完整窗口时峰值为 null。运动轮询等待 30 ms，回读和相邻采样间隔上限 350 ms。关节速度仍逐次检查，相邻关节角变化余量为 0.03°。 |
 | 时限 | SDK 通信 250 ms，单个动作预算上限 150 s，MoveL 按 3 s 加两倍预计时间，开合 12 s，持物预留释放时间和次数。故障停止另行确认轨迹为零且相邻关节变化 <0.02°，最多 5 次，间隔 40 ms。 |
 
 ## 六个工具
@@ -79,15 +87,42 @@ cd "$HOME/Documents/robot/realman_rua" && (
 - `task_control()` 检查设备。申请用 `task_control(task=描述, scope=范围)`，结束用 `task_control(finish_task_id=任务编号)`。scope 含 workspace（米，两组 XYZ 上下界）、yaw_range_deg、actions（move、rotate、open、close 的必要子集）和 max_actions。含起点、停稳余量、释放和撤离。
 - `get_state(task_id)` 返回 30 秒单用的 state_id。无参只读。新状态、观测、检查和动作使旧编号失效。新观测、检查、授权申请和动作使旧图失效。
 - `observe()` 获取 640 × 480 RGB 和拍摄位姿。30 fps，两路帧号推进即有流活性。非阻塞轮询偶尔无帧可继续，超过 600 ms 未推进按失联处理，未授权时可额外等 200 ms。500 ms 只计取帧，单次等待 ≤200 ms。要求同一时钟域、配对差 ≤38 ms。全局或系统时间戳须在拍摄开始至接收后 5 ms 内，硬件时钟先等 ≥70 ms。保留有效深度和非恒定彩色图检查。
-- `pixel_to_world(observation_id,u,v)` 用实测 TCP 和原标定求表面点，水平校正一次。中心深度有效，5×5 邻域有效率 ≥70%，极差 ≤8 mm，中心与中值差 ≤4 mm。选点和方向计算见 AGENTS.md。
+- `pixels_to_world(observation_id, pixels)` 将同帧原图整数像素批量转换为 Base 表面点（米）。用拍摄时的实测 TCP 和原标定，水平校正一次。中心深度有效，5×5 邻域有效率 ≥70%，极差 ≤8 mm，中心与中值差 ≤4 mm。
 - `move_to(state_id,x_m,y_m,z_m,yaw_deg)` 使用绝对目标，省略项保持。一次预检后只发一次非阻塞 MoveL，不排队。motion 返回比例、窗口峰值、耗时、停稳时间和采样间隔。
-- `set_gripper(state_id,action)` 只在 Z −27～−25 mm 开合，常用 −26.05 mm，须确认实际支撑。速度指令 100、力控指令 50，轮询等待 40 ms。连续两次反馈均满足结束条件才确认。模式 1 且开口原始值为 949～1001（约 68～71 mm）判为张满，模式 2 判为空夹。夹持确认和搬运期间均要求模式 6（力控接触）且夹持力为 50～787 g（含端点）。开口反馈仍须为有限值，返回原始值和标定范围内的毫米估算值，夹持判定不限制开口大小。允许接触初期 200 ms 建立力反馈，超上限立即停止。现场新读数先在支撑位记录，不自动扩展搬运范围。
+- `set_gripper(state_id,action)` 开合前由 Agent 确认物体已获实际支撑且夹爪有扫掠净空。速度指令 100、力控指令 50，轮询等待 40 ms。连续两次反馈均满足结束条件才确认。模式 1 且开口原始值为 949～1001（约 68～71 mm）判为张满，模式 2 判为空夹。夹持确认要求模式 6（力控接触）且夹持力为 20～787 g（含端点），接触初期允许 200 ms 建立力反馈。开口反馈须为有限值，返回原始值和标定范围内的毫米估算值，夹持判定不限制开口大小。
+
+### 搬运时的夹持力复查
+
+**20 g 下限和低值复查待真机验证。** 仅在已确认持物的 MoveL 监测中，模式 6 且其他检查正常时，夹持力低于 20 g（含 0 g）立即单独回读一次夹爪。复查须仍为模式 6、夹持力在 20～787 g 内且其余反馈正常，才能继续。复查异常、读取失败或超时按原机制停止并锁存。模式异常、报警、离线或超过 787 g 直接触发保护。开合和静止监测不做此复查。
+
+复查不额外等待，与首次回读共用 350 ms 时限，受动作和任务期限约束。必要时仅缩短本次 SDK 接收超时，随后恢复。运动回执和故障诊断中的 `motion.force_rechecks` 按次记录采样时间 `sample_s`、首读 `first` 和复查 `second`，包括力、模式、开口和报警。未取得有效回读时保留首读及故障原因。
+
+### 视觉定位
+
+Agent 在工作空间和任务授权范围内，根据视觉定位的支撑面、物体尺寸和夹持位置分别确定抓取与释放的 TCP 高度。叠放时以承托物顶面为放置支撑面。服务端不判断物体是否已受支撑。
+
+用 `pixels_to_world(observation_id, [[320,240], [325,240]])` 一次查询同帧所需点。单点也传列表，如 `[[320,240]]`。示例返回省略部分字段。
+
+```json
+{
+  "ok": true,
+  "observation_id": "abc123",
+  "results": [
+    {"ok": true, "pixel": [320, 240], "xyz_base_m": [0.421, 0.032, -0.020]},
+    {"ok": false, "pixel": [325, 240], "code": "INVALID_POINT", "message": "无有效深度，请另选像素或重新观察"}
+  ]
+}
+```
+
+顶层 `ok` 表示批次是否完成。`results` 与输入顺序一致，仅使用其中 `ok=true` 的点。格式错误、越界或深度无效只影响该点，即使所有点都无效也逐点返回。空列表返回 `INVALID_REQUEST`，观测失效返回 `STALE_FRAME`。
+
+定位信息充分就继续。同一任务内，未移动物体可沿用已确认的 Base 坐标，观测编号失效或腕部旋转无需重测。目标可能变化时只更新受影响的定位。保留授权前的新鲜观测、目标和净空复核、抓放确认及最终视觉验证。选点和方向计算见 AGENTS.md。
 
 ## 返回与恢复
 
 先检查 MCP 调用，再确认业务 ok 和所需字段。action_sent 指本次调用，fault_action_sent 指故障动作。下发不等于完成，未知回执禁止重发。
 
-- 在安全、无在途动作且授权有效时，recoverable=true 且 action_sent=false 可原地恢复。STALE_STATE 只刷新状态，STALE_FRAME、FRAME_UNAVAILABLE 重拍，INVALID_POINT 换点，图像 DATA_ERROR 重新获取，PLAN_REJECTED 重规划或分段。同一问题最多再试两次。
+- 在安全、无在途动作且授权有效时，recoverable=true 且 action_sent=false 可原地恢复。STALE_STATE 只刷新状态，INVALID_POINT 仅在信息不足时优先同帧换点，STALE_FRAME、FRAME_UNAVAILABLE 或图像 DATA_ERROR 仅在仍需新图时重拍，PLAN_REJECTED 重规划或分段。同一问题最多再试两次。
 - EMPTY_GRASP 已完成闭合，保持支撑，新图确认后另取状态张开并重规划。GRIP_UNCONFIRMED 返回实测读数，禁止移动或自动松爪。TARGET_MISSED 表示轨迹已正常结束且停稳但未达标。安全时结束任务，报告原因。
 - 实测越界、报警、超速、碰撞、意外运动、失联、持物异常或无法确认动作结果时撤权、锁存并尝试停止。FAULT_LATCHED 保留 cause_code。禁止自动清警或解锁。SDK 自碰撞不覆盖实际工位人员、桌面、外装相机、夹爪、线缆和工件，视觉及轮询不能替代物理防护。
 

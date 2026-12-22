@@ -158,15 +158,23 @@ def make_server(robot=None, recording=None, reference=None):
         return [image, metadata]
 
     @tool
-    def pixel_to_world(observation_id: str, u: StrictInt, v: StrictInt):
-        """将本次观测的整数像素投影到 Base，单位 m。结果是表面点，非目标 TCP。"""
+    def pixels_to_world(observation_id: str, pixels: list):
+        """同帧原图整数像素 [[u,v], ...] 转 Base 表面点（m），单点也传列表。按序检查 results 各项的 ok，表面点不能直接用作 TCP 目标。"""
         if frame is None or frame.id != observation_id:
             return error("STALE_FRAME", "观测已失效，请重新 observe", True)
-        try:
-            point = robot.locate(frame, u, v) if robot else frame.point(u, v)
-            return dict(ok=True, **point)
-        except ValueError as exc:
-            return error("INVALID_POINT", exc, True)
+        if not pixels:
+            return error("INVALID_REQUEST", "pixels 至少需要一个像素", True)
+        results = []
+        for pixel in pixels:
+            # 格式错误也走原有的帧时效和整数像素检查，避免整批预校验失败。
+            u, v = pixel if isinstance(pixel, list) and len(pixel) == 2 else (None, None)
+            try:
+                point = robot.locate(frame, u, v) if robot else frame.point(u, v)
+                del point["observation_id"]
+                results.append(dict(ok=True, **point))
+            except ValueError as exc:
+                results.append(dict(pixel=pixel, **error("INVALID_POINT", exc, True)))
+        return dict(ok=True, observation_id=frame.id, results=results)
 
     @tool
     def move_to(state_id: str, x_m: StrictFloat | None = None, y_m: StrictFloat | None = None,
@@ -205,7 +213,7 @@ def main():
 
     class LocalServer(uvicorn.Server):
         def handle_exit(self, sig, frame):
-            robot.shutdown.set()  # 运动轮询中也响应终端中断
+            robot.request_shutdown()  # 运动轮询中也响应终端中断
             super().handle_exit(sig, frame)
 
     try:

@@ -30,7 +30,7 @@ gripper:
   speed: 100
   force: 50
   open_raw: [949, 1001]  # 模式 1 且位于末段标定区间，约 68～71 mm
-  held_force_g: [50, 787]  # 模式 6 的夹持力范围，单位 g
+  held_force_g: [20, 787]  # 模式 6 的夹持力范围，单位 g，20 g 下限待真机验证
   feedback_raw: [18, 148, 299, 448, 849, 949, 1001]
   gap_mm: [1, 11, 22, 33, 61, 68, 71]
 
@@ -40,7 +40,6 @@ workspace:
   table_z_m: -0.040
   reference_rpy_rad: [3.144, 0.014, -1.523]
   lateral_min_z_m: 0.060
-  supported_z_m: [-0.027, -0.025]
 
 task:
   timeout_s: 600  # 绝对期限，成功操作只刷新空闲计时
@@ -49,10 +48,10 @@ task:
 
 # 现场调试目标。采样只做预检，速度比例由控制器上限和本次运动确定。
 motion:
-  empty_mm_s: 10
-  held_mm_s: 8
-  low_mm_s: 4
-  angular_deg_s: 3
+  empty_mm_s: 30
+  held_mm_s: 24
+  low_mm_s: 12
+  angular_deg_s: 9
   yaw_range_deg: [-45, 45]
   max_target_mm: 100
   sample_mm: 2

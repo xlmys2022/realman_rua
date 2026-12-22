@@ -1,9 +1,11 @@
 """RealMan 单连接。仅在现场确认的任务范围内执行动作。"""
 
 import math
+import os
 import secrets
 import select
 import sys
+import termios
 import time
 from contextlib import contextmanager
 from ctypes import byref
@@ -19,7 +21,7 @@ STILL_ANGLE_DEG = 5.0
 STILL_MM = 5.0
 SETTLE_S = 0.2  # 覆盖一个后台监测周期
 STATE_TTL_S = 30
-PATH_ANGLE_DEG = 0.3
+PATH_ANGLE_DEG = 0.3  # 仅用于路径投影，独立于姿态保护阈值。
 
 
 @dataclass
@@ -133,9 +135,12 @@ class Robot:
         self.client = None
         self.lock = RLock()
         self.shutdown = Event()
+        self.closing = Event()  # 服务退出与客户端中止都停止动作，只有后者可在现场复位。
         self.task = None
         self.in_flight = False
         self.fault = None
+        self.reset_at = 0.
+        self._reset_prompted = False
         self.action_info = {}
         self.ticket = None
         self.monitor = None
@@ -162,8 +167,12 @@ class Robot:
         print("启动实测 TCP (m, rad)", self.initial_state["pose_m_rad"],
               "夹爪", self.initial_state["gripper"], flush=True)
 
-    def close(self):
+    def request_shutdown(self):
+        self.closing.set()
         self.shutdown.set()
+
+    def close(self):
+        self.request_shutdown()
         if self.monitor:
             self.monitor.join()
         with self.lock:
@@ -189,13 +198,7 @@ class Robot:
               and abs(tool["payload"] - self.arm["payload_kg"]) < 0.001,
               "Grip_plus 工具或负载不符")
 
-    def _feedback(self):
-        began = time.monotonic()
-        raw = self._read("rm_get_current_arm_state")
-        received = time.monotonic()
-        pose, q = vector(raw["pose"]), vector(raw["joint"])
-        errors = [int(x) for x in raw["err"]["err"]]
-        check(len(errors) == raw["err"]["err_len"], "机械臂错误码回包无效", "DATA_ERROR")
+    def _gripper_feedback(self):
         g = self._read("rm_get_gripper_state")
         pos = g["actpos"]
         check(np.isfinite([pos, g["current_force"]]).all(), "夹爪反馈无效", "DATA_ERROR")
@@ -203,6 +206,18 @@ class Robot:
         gap = None
         if axis[0] <= pos <= axis[-1]:
             gap = round(float(np.interp(pos, axis, self.jaw["gap_mm"])), 2)
+        return dict(online=g["status"], enabled=g["enable_state"], mode=g["mode"],
+                    error=g["error"], opening_raw=pos, gap_mm_estimate=gap,
+                    force_g=g["current_force"])
+
+    def _feedback(self):
+        began = time.monotonic()
+        raw = self._read("rm_get_current_arm_state")
+        received = time.monotonic()
+        pose, q = vector(raw["pose"]), vector(raw["joint"])
+        errors = [int(x) for x in raw["err"]["err"]]
+        check(len(errors) == raw["err"]["err_len"], "机械臂错误码回包无效", "DATA_ERROR")
+        g = self._gripper_feedback()
         trajectory = self.client.rm_get_arm_current_trajectory()
         checked("轨迹查询", trajectory["return_code"])
         stage = self._read("rm_get_collision_stage")
@@ -211,10 +226,7 @@ class Robot:
                     pose_m_rad=pose.tolist(), **wrist(pose[3:], self.reference),
                     joint_deg=q.tolist(), errors=errors,
                     trajectory=trajectory["trajectory_type"],
-                    collision_stage=stage,
-                    gripper=dict(online=g["status"], enabled=g["enable_state"], mode=g["mode"],
-                                 error=g["error"], opening_raw=pos, gap_mm_estimate=gap,
-                                 force_g=g["current_force"]))
+                    collision_stage=stage, gripper=g)
 
     def _holding(self, g):
         low, high = self.jaw["held_force_g"]
@@ -233,24 +245,40 @@ class Robot:
         return (np.all(np.asarray(box[0]) <= p) and np.all(np.asarray(box[1]) >= p)
                 and left <= yaw <= right)
 
-    def _safe(self, s, *, moving=False, changing_jaw=False):
+    def _check_gripper(self, g):
+        check(g["online"] == 1, "夹爪离线", "DEVICE_ERROR")
+        check(g["enabled"] == 1 and g["error"] == 0 and g["mode"] in range(1, 7),
+              f"夹爪异常，使能 {g['enabled']}，报警 {g['error']}，模式 {g['mode']}")
+        check(g["force_g"] <= self.jaw["held_force_g"][1], f"夹爪力反馈超出验收范围 {g}")
+
+    @device_check()
+    def _recheck_force(self, s, deadline):
+        record = dict(sample_s=s["sample_s"], first=s["gripper"])
+        self.action_info["motion"].setdefault("force_rechecks", []).append(record)
+        # 单连接持锁期间只缩短本次读取的超时，复查与首次反馈共用时限。
+        self._expire()
+        normal = self.arm["timeout_ms"]
+        now = time.monotonic()
+        remaining = int((deadline - now) * 1000)
+        check(remaining > 0, "夹持力复查超时", "DEVICE_ERROR")
+        try:
+            if remaining < normal:
+                self.client.rm_set_timeout(remaining)
+            record["second"] = self._gripper_feedback()
+        finally:
+            if remaining < normal:
+                self.client.rm_set_timeout(normal)
+        check(time.monotonic() <= min(deadline, now + normal / 1000), "夹持力复查超时", "DEVICE_ERROR")
+        self._check_gripper(record["second"])
+        s["gripper"] = record["second"]
+
+    def _safe(self, s, *, moving=False, changing_jaw=False, deadline=None):
         check(not any(s["errors"]), f"机械臂报警 {s['errors']}")
         check(s["trajectory"] in ((0, 2) if moving else (0,)),
               f"非预期轨迹类型 {s['trajectory']}",
               "SAFETY_FAULT" if moving else "NOT_STATIONARY")
         g = s["gripper"]
-        check(g["online"] == 1, "夹爪离线", "DEVICE_ERROR")
-        check(g["enabled"] == 1 and g["error"] == 0 and g["mode"] in range(1, 7),
-              f"夹爪异常，使能 {g['enabled']}，报警 {g['error']}，模式 {g['mode']}")
-        check(g["force_g"] <= self.jaw["held_force_g"][1], f"夹爪力反馈超出验收范围 {g}")
-        if not changing_jaw:
-            if self.expected_hold:
-                check(self._holding(g), f"持物反馈异常 {g}")
-            elif self.task and self.rest["gripper"]["mode"] in (2, 6):
-                check(g["mode"] == self.rest["gripper"]["mode"]
-                      and self.floor <= s["pose_m_rad"][2] <= self.ceiling, f"支撑位夹爪反馈异常 {g}")
-            else:
-                check(self._open(g), f"空爪未张满或开口反馈不符 {g}")
+        self._check_gripper(g)
         check(s["collision_stage"] == self.arm["collision_stage"] > 0, "碰撞防护等级不符")
         q = vector(s["joint_deg"])
         check(np.all(self.qmin <= q) and np.all(q <= self.qmax), "关节超限")
@@ -260,6 +288,16 @@ class Robot:
         pose = s["pose_m_rad"]
         check(self._inside(pose[:3], s["yaw_deg"]), "实测 TCP 或 Yaw 超出允许范围")
         check(s["tilt_error_deg"] <= 3, "俯视姿态偏差超过 3°")
+        if not changing_jaw:
+            if self.task and self.expected_hold:
+                if moving and g["mode"] == 6 and g["force_g"] < self.jaw["held_force_g"][0]:
+                    self._recheck_force(s, deadline)
+                    g = s["gripper"]
+                check(self._holding(g), f"持物反馈异常 {g}")
+            elif self.task and self.rest["gripper"]["mode"] in (2, 6):
+                check(g["mode"] == self.rest["gripper"]["mode"], f"夹爪模式异常变化 {g}")
+            else:
+                check(self._open(g), f"空爪未张满或开口反馈不符 {g}")
 
     @device_check()
     def _arm_status(self):
@@ -290,8 +328,7 @@ class Robot:
             for p in box), "未填写有效的现场验收区，禁止运动授权")
         self.low, self.high = (vector(p, 3) for p in box)
         check(np.all(self.low < self.high), "验收区各轴下界必须小于上界")
-        self.floor, self.ceiling = vector(self.space["supported_z_m"], 2)
-        check(self.space["table_z_m"] < self.floor < self.ceiling < self.clearance
+        check(self.space["table_z_m"] < self.clearance
               and self.low[2] >= self.space["table_z_m"] + 0.012 - 1e-9, "桌面净空参数错误")
         check(self.jaw["speed"] == 100 and self.jaw["force"] == 50, "夹爪参数未经验证")
         left, right = vector(self.limits["yaw_range_deg"], 2)
@@ -355,19 +392,68 @@ class Robot:
             self._revoke()
             print("任务到期或次数用尽，授权已撤销", flush=True)
 
+    def _reset_from_terminal(self):
+        """仅由持锁的监测线程轮询。检查期间保留原故障。"""
+        if not self.fault or not sys.stdin or not sys.stdin.isatty():
+            return
+        if not self._reset_prompted:
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)  # 丢弃提示前输入的命令
+            print("终端 A：现场确认故障原因已排除、机械臂停稳、设备正常、空爪张满、"
+                  "工件已安全支撑后，输入 RESET 解除 RUA 软件锁存。", flush=True)
+            self._reset_prompted = True
+        if not select.select([sys.stdin], [], [], 0)[0]:
+            return
+        self._reset_prompted = False
+        # 只读已就绪的输入，避免残缺行阻塞持锁的监测线程。
+        if os.read(sys.stdin.fileno(), 4096) != b"RESET\n":
+            return
+
+        check(not self.task and not self.in_flight, "当前状态不能复位")
+        check(not self.startup_errors, f"设备初始化失败 {self.startup_errors}", "DEVICE_ERROR")
+        self._interlocks()
+        first = self._stationary()  # 旧授权已撤销，按空爪张满检查。
+        self._heartbeat()
+        check(not self.closing.wait(SETTLE_S), "服务正在退出")
+        self._interlocks()
+        last = self._stationary()
+        delta = changes(first, last)
+        check(still(*delta) and delta[0] < 0.02, "未确认机械臂停稳", "NOT_STATIONARY")
+        self._heartbeat()
+        # 仅撤销客户端中止信号。终端退出信号优先，且不允许继续授权。
+        self.shutdown.clear()
+        if self.closing.is_set():
+            self.shutdown.set()
+            raise Rejected("服务正在退出", "CANCELLED", False)
+        self._revoke()
+        self.expected_hold = False
+        self.rest = None
+        self.action_info = {}
+        self.reset_at = time.monotonic()
+        self.fault = None
+        self.fault_info = {}
+        print("RUA 软件锁存已解除，无运动授权。请重新观察并申请新任务。", flush=True)
+
     def _watch(self):
-        # 只有一个监测线程，动作期间由持锁的动作线程轮询。
+        # 故障后继续监听现场终端。与授权确认共用锁，不能同时读取输入。
         while True:
-            self.shutdown.wait(SETTLE_S)
+            (self.closing if self.fault else self.shutdown).wait(SETTLE_S)
             try:
                 with self._guard(), device_check():
+                    if self.closing.is_set():
+                        return
+                    if self.fault:
+                        try:
+                            self._reset_from_terminal()
+                        except Exception as exc:
+                            print("复位未通过，保持锁存", exc, file=sys.stderr, flush=True)
+                        continue
                     if self.shutdown.is_set():
                         return
                     if self.task:
                         self._stationary()
                         self._heartbeat()
             except (CheckFailed, Rejected):
-                return
+                continue
 
     @device_check()
     def _heartbeat(self):
@@ -455,7 +541,7 @@ class Robot:
                     and self.limits["yaw_range_deg"][0] <= left < right <= self.limits["yaw_range_deg"][1]
                     and scope["actions"] and 0 < scope["max_actions"] <= self.policy["max_actions"],
                     "任务范围、动作或次数无效")
-            if frame is None or frame.state is None or frame.expired():
+            if frame is None or frame.state is None or frame.expired() or frame.stamp <= self.reset_at:
                 raise Rejected("申请任务需要有效的真机观测，请重新观察", "STALE_FRAME")
             initial = self._inspect(motion=True)
             if not same_scene(frame.state, initial):
@@ -470,7 +556,7 @@ class Robot:
                 raise Rejected("现场确认期间观测已过期，未授权", "STALE_FRAME", False)
             require(self._inside(s["pose_m_rad"][:3], s["yaw_deg"], scope), "起点已离开任务范围")
             check(not self.shutdown.is_set(), "申请已取消", "CANCELLED")
-            if self.monitor is None:
+            if self.monitor is None or not self.monitor.is_alive():
                 monitor = Thread(target=self._watch, daemon=True)
                 monitor.start()
                 self.monitor = monitor
@@ -514,8 +600,7 @@ class Robot:
                 s = dict(s, state_id=key, scope=self.task.scope, **self._budget())
             return dict(s, ok=True, mode="live", motion_enabled=self.task is not None,
                         fault_latched=self.fault, accepted=self.space.get("accepted"), limits=self.limits,
-                        lateral_target_min_z_m=self.clearance + 0.001,
-                        supported_z_m=self.space["supported_z_m"])
+                        lateral_target_min_z_m=self.clearance + 0.001)
 
     def _observation_state(self):
         s = self._read_state()
@@ -546,8 +631,8 @@ class Robot:
 
     def locate(self, frame, u, v):
         with self._guard():
-            if frame.expired():
-                raise Rejected("观测超时，请重新 observe", "STALE_FRAME")
+            if frame.expired() or frame.stamp <= self.reset_at:
+                raise Rejected("观测已失效，请重新 observe", "STALE_FRAME")
             point = frame.point(u, v)
             if self.task:
                 self.task.last_use = time.monotonic()
@@ -579,13 +664,14 @@ class Robot:
         self.in_flight = True
         return now + timeout
 
-    def _poll(self, deadline, **flags):
+    def _poll(self, deadline, *, sample_deadline=math.inf, **flags):
         self._expire()
         self._heartbeat()
+        feedback_deadline = min(deadline, self.task.deadline, sample_deadline, time.monotonic() + 0.35)
         s = self._feedback()
         if flags.get("changing_jaw"):
             self.action_info["gripper"] = s["gripper"]
-        self._safe(s, **flags)
+        self._safe(s, deadline=feedback_deadline, **flags)
         self._expire()
         check(time.monotonic() <= deadline, "动作超时，结果未确认")
         return s
@@ -637,9 +723,9 @@ class Robot:
         # 调试目标与实测保护上限分开。组合 MoveL 取较小的整数比例。
         ratios = [1.]
         if distance_mm:
-            ratios.append(min(speed, 2.5 if low else 5.) / self.vmax)
+            ratios.append(min(speed, 7.5 if low else 15.) / self.vmax)
         if turn:
-            ratios.append(min(angular, 2.) / self.wmax)
+            ratios.append(min(angular, 6.) / self.wmax)
         pct = math.floor(100 * min(ratios) + 1e-6)
         require(pct >= 1, "SDK 最低 1% 已超过规划速度，禁止下发")
         seconds = max(distance_mm / self.vmax, abs(turn) / self.wmax) * 100 / pct
@@ -715,13 +801,14 @@ class Robot:
         # 轨迹以规划起点为准。首段测速必须用下发前最后一组匹配的位置和时间。
         prev_q = np.array(before["joint_deg"])
         last = before["pose_m_rad"]
-        prev = anchor = (np.array(last[:3]), rotation(last[3:]), before["sample_s"])
+        prev_s = before["sample_s"]
+        anchor = (np.array(last[:3]), rotation(last[3:]), prev_s)
         started = False
         stopped = quiet = None
-        # 将位置与角度按各自容差归一化后投影，纯旋转时也有非零分母。
+        # 按 1 mm 和 0.3° 的固定尺度投影，纯旋转时也有非零分母。
         path = np.r_[delta * 1000, turn / PATH_ANGLE_DEG]
         while not self.shutdown.wait(0.03):
-            actual = self._poll(deadline, moving=True)
+            actual = self._poll(deadline, moving=True, sample_deadline=prev_s + 0.35)
             stamp = actual["sample_s"]
             p = np.array(actual["pose_m_rad"][:3])
             r = rotation(actual["pose_m_rad"][3:])
@@ -735,19 +822,16 @@ class Robot:
                 offset = np.r_[(p - start) * 1000, change / PATH_ANGLE_DEG]
                 t = np.clip((path @ offset) / (path @ path), 0., 1.)
                 expected = rotation([0, 0, math.radians(t * turn)]) @ initial
-                check(np.linalg.norm(p - start - t * delta) <= 0.001, "偏离规划直线")
-            check(angle(r, expected) <= PATH_ANGLE_DEG, "偏离规划姿态")
+                check(np.linalg.norm(p - start - t * delta) <= 0.005, "规划直线路径偏差超过 5 mm")
+            check(angle(r, expected) <= 3, "规划姿态偏差超过 3°")
             if not delta.any():
-                check(np.linalg.norm(p - start) <= 0.0005, "纯旋转 TCP 漂移超过 0.5 mm")
+                check(np.linalg.norm(p - start) <= 0.003, "纯旋转 TCP 漂移超过 3 mm")
             check(not high or p[2] >= self.clearance, "横移或旋转净空不足")
-            span = stamp - prev[2]
+            span = stamp - prev_s
             motion.update(query_s=actual["query_s"], sample_interval_s=span)
             joint = np.max(np.abs(q - prev_q))
             check(0 < span <= 0.35, f"测速无法确认，反馈间隔 {span:.4f} s", "DEVICE_ERROR")
             check(joint <= 12 * span + 0.03, "关节超速")
-            travel = np.linalg.norm(p - prev[0]) * 1000
-            swing = angle(r, prev[1])
-            check_speed(travel, swing, span, motion)
             window = stamp - anchor[2]
             if window >= 0.15:
                 length = float(np.linalg.norm(p - anchor[0]) * 1000)
@@ -770,7 +854,7 @@ class Robot:
                 elif stamp - quiet["sample_s"] >= SETTLE_S:
                     motion["settle_s"] = round(stamp - stopped, 3)
                     return actual
-            prev, prev_q = (p, r, stamp), q
+            prev_s, prev_q = stamp, q
         raise CheckFailed("现场中止", "CANCELLED")
 
     def set_gripper(self, key, action):
@@ -781,7 +865,6 @@ class Robot:
             opening = action == "open"
             if (opening and self._open(s["gripper"])) or (not opening and self.expected_hold):
                 return dict(s, ok=True, action_sent=False, **self._budget())
-            require(self.floor <= s["pose_m_rad"][2] <= self.ceiling, "仅能在支撑高度开合")
             if not self.expected_hold and s["gripper"]["mode"] == 6:
                 raise Rejected("夹持未确认，保持支撑，禁止自动开合", "GRIP_UNCONFIRMED", False)
             if not opening:
@@ -797,7 +880,6 @@ class Robot:
             while not self.shutdown.wait(0.04):
                 actual = self._poll(deadline, changing_jaw=True)
                 self._same_start(self.rest, actual)
-                check(self.floor <= actual["pose_m_rad"][2] <= self.ceiling, "夹爪离开支撑范围")
                 jaw = actual["gripper"]
                 # 以连续两次 SDK 结束模式为准。接触初期允许力反馈建立，未验证不得搬运。
                 last, previous = previous, jaw

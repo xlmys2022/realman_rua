@@ -21,6 +21,7 @@ STILL_ANGLE_DEG = 5.0
 STILL_MM = 5.0
 SETTLE_S = 0.2  # 覆盖一个后台监测周期
 STATE_TTL_S = 30
+MOVEL_TIMEOUT_SPEED_RATIO = 0.40  # 示教器全局调速的固定参考值，仅用于估算 MoveL 超时。
 PATH_ANGLE_DEG = 0.3  # 仅用于路径投影，独立于姿态保护阈值。
 
 
@@ -728,8 +729,9 @@ class Robot:
             ratios.append(min(angular, 6.) / self.wmax)
         pct = math.floor(100 * min(ratios) + 1e-6)
         require(pct >= 1, "SDK 最低 1% 已超过规划速度，禁止下发")
-        seconds = max(distance_mm / self.vmax, abs(turn) / self.wmax) * 100 / pct
-        return speed, angular, pct, 3 + 2 * seconds
+        nominal_s = max(distance_mm / self.vmax, abs(turn) / self.wmax) * 100 / pct
+        estimated_s = nominal_s / MOVEL_TIMEOUT_SPEED_RATIO
+        return speed, angular, pct, 3 + 2 * estimated_s
 
     def move_to(self, key, xyz, yaw_deg=None):
         with self._guard():
